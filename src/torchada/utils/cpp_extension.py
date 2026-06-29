@@ -189,52 +189,77 @@ def _patch_torch_musa_stable_headers() -> None:
     except ImportError:
         pass
 
-    # Injected as one block, anchored just before ``numel()``. ``mutable_data_ptr``
-    # is the sentinel: absent in stock torch_musa, present after we patch, so the
-    # presence check below makes re-runs a no-op.
+    # Inject missing methods just before ``numel()``. Older torchada revisions
+    # added only a subset of this block, so use per-method checks instead of one
+    # coarse sentinel; this lets reinstalling torchada upgrade a partially patched
+    # torch_musa header in place.
     anchor = "  int64_t numel() const {"
-    methods = (
-        "  void* mutable_data_ptr() const { return data_ptr(); }\n"
-        "  const void* const_data_ptr() const { return data_ptr(); }\n"
-        "  template <typename T>\n"
-        "  T* mutable_data_ptr() const { return reinterpret_cast<T*>(data_ptr()); }\n"
-        "  template <typename T>\n"
-        "  const T* const_data_ptr() const {\n"
-        "    return reinterpret_cast<const T*>(data_ptr());\n"
-        "  }\n"
-        "  int64_t element_size() const {\n"
-        "    return static_cast<int64_t>(\n"
-        "        aoti_torch_dtype_element_size(static_cast<int32_t>(scalar_type())));\n"
-        "  }\n"
-        # sizes/strides/device: torch 2.10 stable Tensor accessors newer vLLM/SGLang
-        # stable kernels use. Gated on TORCHADA_STABLE_ACCESSORS (defined by
-        # torchada_stable_box.h, which also defines torch::stable::Device) so a TU
-        # that does not force-include the box header is untouched.
-        "#ifdef TORCHADA_STABLE_ACCESSORS\n"
-        "  c10::IntArrayRef sizes() const {\n"
-        "    int64_t* p;\n"
-        "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_sizes(ath_.get(), &p));\n"
-        "    return c10::IntArrayRef(p, dim());\n"
-        "  }\n"
-        "  c10::IntArrayRef strides() const {\n"
-        "    int64_t* p;\n"
-        "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_strides(ath_.get(), &p));\n"
-        "    return c10::IntArrayRef(p, dim());\n"
-        "  }\n"
-        "  torch::stable::Device device() const {\n"
-        "    int32_t dt, di;\n"
-        "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_device_type(ath_.get(), &dt));\n"
-        "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_device_index(ath_.get(), &di));\n"
-        "    return torch::stable::Device(dt, di);\n"
-        "  }\n"
-        "  bool is_privateuseone() const { return device().is_privateuseone(); }\n"
-        "  int64_t storage_offset() const {\n"
-        "    int64_t o;\n"
-        "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_storage_offset(ath_.get(), &o));\n"
-        "    return o;\n"
-        "  }\n"
-        "#endif\n\n"
-    ) + anchor
+    method_blocks = (
+        ("void* mutable_data_ptr() const",
+         "  void* mutable_data_ptr() const { return data_ptr(); }\n"),
+        ("const void* const_data_ptr() const",
+         "  const void* const_data_ptr() const { return data_ptr(); }\n"),
+        ("T* mutable_data_ptr() const",
+         "  template <typename T>\n"
+         "  T* mutable_data_ptr() const { return reinterpret_cast<T*>(data_ptr()); }\n"),
+        ("const T* const_data_ptr() const",
+         "  template <typename T>\n"
+         "  const T* const_data_ptr() const {\n"
+         "    return reinterpret_cast<const T*>(data_ptr());\n"
+         "  }\n"),
+        ("element_size() const",
+         "  int64_t element_size() const {\n"
+         "    return static_cast<int64_t>(\n"
+         "        aoti_torch_dtype_element_size(static_cast<int32_t>(scalar_type())));\n"
+         "  }\n"),
+    )
+    stable_accessor_blocks = (
+        ("sizes",
+         "  c10::IntArrayRef sizes() const {\n"
+         "    int64_t* p;\n"
+         "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_sizes(ath_.get(), &p));\n"
+         "    return c10::IntArrayRef(p, dim());\n"
+         "  }\n"),
+        ("strides",
+         "  c10::IntArrayRef strides() const {\n"
+         "    int64_t* p;\n"
+         "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_strides(ath_.get(), &p));\n"
+         "    return c10::IntArrayRef(p, dim());\n"
+         "  }\n"),
+        ("device",
+         "  torch::stable::Device device() const {\n"
+         "    int32_t dt, di;\n"
+         "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_device_type(ath_.get(), &dt));\n"
+         "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_device_index(ath_.get(), &di));\n"
+         "    return torch::stable::Device(dt, di);\n"
+         "  }\n"),
+        ("is_privateuseone",
+         "  bool is_privateuseone() const { return device().is_privateuseone(); }\n"),
+        ("storage_offset",
+         "  int64_t storage_offset() const {\n"
+         "    int64_t o;\n"
+         "    TORCH_ERROR_CODE_CHECK(aoti_torch_get_storage_offset(ath_.get(), &o));\n"
+         "    return o;\n"
+         "  }\n"),
+    )
+
+    def has_const_noarg_method(source: str, name: str) -> bool:
+        return re.search(r"\b" + re.escape(name) + r"\s*\(\s*\)\s*const\s*\{",
+                         source) is not None
+
+    def inject_missing_tensor_methods(source: str) -> str:
+        if anchor not in source:
+            return source
+        insertion = "".join(block for sentinel, block in method_blocks
+                            if sentinel not in source)
+        stable_insertion = "".join(
+            block for name, block in stable_accessor_blocks
+            if not has_const_noarg_method(source, name))
+        if stable_insertion:
+            insertion += "#ifdef TORCHADA_STABLE_ACCESSORS\n" + stable_insertion + "#endif\n\n"
+        if not insertion:
+            return source
+        return source.replace(anchor, insertion + anchor, 1)
     # Only column-0 method definitions are matched; call sites inside bodies are
     # indented and so never match, and the negative lookahead keeps already-inline
     # / template / comment lines untouched, which makes the rewrite idempotent.
@@ -249,9 +274,10 @@ def _patch_torch_musa_stable_headers() -> None:
             if os.path.exists(ts):
                 with open(ts, encoding="utf-8") as f:
                     s = f.read()
-                if "mutable_data_ptr" not in s and anchor in s:
+                patched = inject_missing_tensor_methods(s)
+                if patched != s:
                     with open(ts, "w", encoding="utf-8") as f:
-                        f.write(s.replace(anchor, methods, 1))
+                        f.write(patched)
             if os.path.exists(ti):
                 with open(ti, encoding="utf-8") as f:
                     lines = f.read().splitlines(keepends=True)
